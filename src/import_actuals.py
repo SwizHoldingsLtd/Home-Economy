@@ -1,234 +1,389 @@
-
 import csv
 import hashlib
 import os
-import re
 import sys
-from decimal import Decimal, InvalidOperation
+import time
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 import mysql.connector
+import requests
+from requests.auth import HTTPBasicAuth
 
-ROOT = Path(__file__).resolve().parent.parent
-FOLDERS = {
-    "incoming_debit": {
-        "header_row": 4,
-        "data_row": 7,
-        "headers": ["firstbankcard", "transactiontype", "dateposted", "transactionamount", "description"],
-        "type": "debit"
-    },
-    "incoming_credit": {
-        "header_row": 3,
-        "data_row": 4,
-        "headers": ["item", "card", "transactiondate", "postingdate", "transactionamount", "description"],
-        "type": "credit"
-    }
+# Configuration
+DB_HOST = os.environ["DB_HOST"]
+DB_PORT = int(os.getenv("DB_PORT", "3307"))
+DB_NAME = os.environ["DB_NAME"]
+DB_USER = os.environ["DB_USER"]
+DB_PASSWORD = os.environ["DB_PASSWORD"]
+JIRA_BASE_URL = os.environ["JIRA_BASE_URL"].rstrip("/")
+JIRA_EMAIL = os.environ["JIRA_EMAIL"]
+JIRA_API_TOKEN = os.environ["JIRA_API_TOKEN"]
+ROOT = Path(__file__).resolve().parents[1]
+INCOMING_FOLDERS = {
+    "debit": ROOT / "incoming_debit",
+    "credit": ROOT / "incoming_credit",
 }
+JIRA_PAGE_SIZE = 100
+MONEY_QUANTUM = Decimal("0.01")
 
-def clean(value):
-    return str(value or "").replace("\u00a0", " ").strip().strip("'").strip()
 
-def normalize_header(value):
-    return re.sub(r"[^a-z0-9]", "", clean(value).lower())
+def get_db_connection():
+    return mysql.connector.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        database=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        autocommit=False,
+    )
 
-def parse_date(value):
-    value = clean(value)
-    for fmt in ("%Y%m%d", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(value, fmt).date()
-        except ValueError:
-            pass
-    raise ValueError(f"Invalid date: {value}")
+
+def jira_request(session, endpoint, payload=None):
+    url = f"{JIRA_BASE_URL}{endpoint}"
+    for attempt in range(4):
+        response = session.post(url, json=payload, timeout=60) if payload is not None else session.get(url, timeout=60)
+        if response.status_code == 429 and attempt < 3:
+            time.sleep(int(response.headers.get("Retry-After", "5")))
+            continue
+        response.raise_for_status()
+        return response.json()
+    raise RuntimeError("Jira API request failed after repeated rate limits.")
+
+
+def normalize_field_name(value):
+    value = (value or "").strip().casefold()
+    if value.startswith("custom field (") and value.endswith(")"):
+        value = value[len("custom field ("):-1].strip()
+    return value
+
+
+def get_jira_field_ids(session):
+    fields = jira_request(session, "/rest/api/3/field")
+    wanted = {
+        "csv keyword": None,
+        "credit field code": None,
+        "debit field code": None,
+    }
+    for field in fields:
+        name = normalize_field_name(field.get("name"))
+        if name in wanted:
+            wanted[name] = field["id"]
+    missing = [name for name, field_id in wanted.items() if not field_id]
+    if missing:
+        raise RuntimeError(f"Jira custom fields not found: {', '.join(missing)}")
+    return wanted
+
+
+def field_to_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return str(value.get("value") or value.get("name") or value.get("key") or "")
+    if isinstance(value, list):
+        return ", ".join(filter(None, (field_to_text(item) for item in value)))
+    return str(value).strip()
+
+
+def parse_csv_keywords(value):
+    if not value:
+        return []
+    return [part.strip().casefold() for part in str(value).split(",") if part.strip()]
+
+
+def get_jira_issues():
+    session = requests.Session()
+    session.auth = HTTPBasicAuth(JIRA_EMAIL, JIRA_API_TOKEN)
+    session.headers.update({"Accept": "application/json", "Content-Type": "application/json"})
+    field_ids = get_jira_field_ids(session)
+    requested_fields = [
+        "issuetype",
+        field_ids["csv keyword"],
+        field_ids["credit field code"],
+        field_ids["debit field code"],
+    ]
+    jql = 'issuetype = "Sub-task" ORDER BY key ASC'
+    issues = []
+    next_page_token = None
+    while True:
+        payload = {
+            "jql": jql,
+            "fields": requested_fields,
+            "maxResults": JIRA_PAGE_SIZE,
+        }
+        if next_page_token:
+            payload["nextPageToken"] = next_page_token
+        result = jira_request(session, "/rest/api/3/search/jql", payload)
+        for item in result.get("issues", []):
+            fields = item.get("fields", {})
+            issue_type = (fields.get("issuetype") or {}).get("name", "")
+            if issue_type.casefold() != "sub-task":
+                continue
+            raw_keywords = field_to_text(fields.get(field_ids["csv keyword"]))
+            issue = {
+                "issue_key": item["key"],
+                "csv_keywords": parse_csv_keywords(raw_keywords),
+                "debit_code": field_to_text(fields.get(field_ids["debit field code"])),
+                "credit_code": field_to_text(fields.get(field_ids["credit field code"])),
+            }
+            if issue["csv_keywords"]:
+                issues.append(issue)
+        next_page_token = result.get("nextPageToken")
+        if not next_page_token:
+            break
+    return issues
+
+
+def match_jira_issue(description, jira_issues):
+    description = (description or "").casefold()
+    matches = {}
+    for issue in jira_issues:
+        matched_keywords = [
+            keyword for keyword in issue["csv_keywords"]
+            if keyword and keyword in description
+        ]
+        if matched_keywords:
+            matches[issue["issue_key"]] = {
+                "issue": issue,
+                "keywords": matched_keywords,
+            }
+    if len(matches) == 1:
+        return next(iter(matches.values()))["issue"], matches
+    return None, matches
+
+
+def parse_yyyymmdd(value, label):
+    value = (value or "").strip()
+    try:
+        return datetime.strptime(value, "%Y%m%d").date()
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label} date {value!r}; expected YYYYMMDD.") from exc
+
 
 def parse_amount(value):
-    value = clean(value).replace(",", "").replace("$", "")
     try:
-        return Decimal(value).quantize(Decimal("0.01"))
-    except InvalidOperation:
-        raise ValueError(f"Invalid transaction amount: {value}")
+        return Decimal(str(value).replace(",", "").strip()).quantize(
+            MONEY_QUANTUM, rounding=ROUND_HALF_UP
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid transaction amount: {value!r}") from exc
 
-def normalize_card(value):
-    digits = re.sub(r"\D", "", clean(value))
-    if len(digits) < 4:
-        raise ValueError("Card number must contain at least four digits")
+
+def normalize_card_number(value):
+    digits = "".join(character for character in str(value) if character.isdigit())
+    if not digits:
+        raise ValueError("Card number is blank or invalid.")
     return digits[-4:]
 
-def normalize_file(path, folder):
-    config = FOLDERS[folder]
 
-    with path.open("r", encoding="utf-8-sig", newline="") as file:
-        rows = list(csv.reader(file))
-
-    header_index = config["header_row"] - 1
-    data_index = config["data_row"] - 1
-
+def read_csv_rows(path, source_type):
+    with path.open("r", encoding="utf-8-sig", newline="") as csv_file:
+        rows = list(csv.reader(csv_file))
+    if source_type == "debit":
+        header_index, data_index = 3, 6
+        expected = ["first bank card", "transaction type", "date posted",
+                    "transaction amount", "description"]
+    else:
+        header_index, data_index = 2, 3
+        expected = ["item #", "card #", "transaction date", "posting date",
+                    "transaction amount", "description"]
     if len(rows) <= header_index:
-        raise ValueError("CSV does not contain the expected header row")
-
-    actual_headers = [normalize_header(x) for x in rows[header_index]]
-    if actual_headers[:len(config["headers"])] != config["headers"]:
+        raise ValueError(f"{path.name}: CSV does not contain the expected header row.")
+    headers = [header.strip().casefold() for header in rows[header_index]]
+    if headers[:len(expected)] != expected:
         raise ValueError(
-            f"Unexpected CSV headers: {rows[header_index]}"
+            f"{path.name}: unexpected headers on row {header_index + 1}. "
+            f"Expected {expected}; found {headers}."
         )
-
     normalized = []
-    generated_item = 0
-
-    for line_number, row in enumerate(rows[data_index:], start=config["data_row"]):
-        if not row or not any(clean(value) for value in row):
+    for row_number, row in enumerate(rows[data_index:], start=data_index + 1):
+        if not row or not any(cell.strip() for cell in row):
             continue
-
-        if config["type"] == "debit":
-            if len(row) < 5:
-                raise ValueError(f"Invalid debit row {line_number}")
-
-            card = normalize_card(row[0])
-            transaction_type = clean(row[1]).upper()
-
-            if transaction_type not in ("CREDIT", "DEBIT"):
-                raise ValueError(f"Invalid transaction type on row {line_number}")
-
-            posting_date = parse_date(row[2])
-            transaction_date = posting_date
-            amount = parse_amount(row[3])
-            description = clean(row[4])
-
-            generated_item += 1
-            item_number = generated_item
-
+        if len(row) < len(expected):
+            raise ValueError(f"{path.name}: row {row_number} has too few columns.")
+        if source_type == "debit":
+            transaction_type = row[1].strip().upper()
+            if transaction_type not in {"CREDIT", "DEBIT"}:
+                raise ValueError(
+                    f"{path.name}: row {row_number} has invalid transaction type "
+                    f"{transaction_type!r}."
+                )
+            posting_date = parse_yyyymmdd(row[2], "Date Posted")
+            transaction = {
+                "item_number": len(normalized) + 1,
+                "card_number": normalize_card_number(row[0]),
+                "transaction_date": posting_date,
+                "posting_date": posting_date,
+                "transaction_amount": parse_amount(row[3]),
+                "description": row[4].strip(),
+            }
         else:
-            if len(row) < 6:
-                raise ValueError(f"Invalid credit row {line_number}")
-
-            item_number = int(clean(row[0]))
-            card = normalize_card(row[1])
-            transaction_date = parse_date(row[2])
-            posting_date = parse_date(row[3])
-            amount = parse_amount(row[4])
-            description = clean(row[5])
-
-        if item_number < 0:
-            raise ValueError(f"Invalid item number on row {line_number}")
-
-        if len(description) > 255:
-            raise ValueError(f"Description exceeds 255 characters on row {line_number}")
-
-        normalized.append((
-            item_number,
-            card,
-            transaction_date,
-            posting_date,
-            amount,
-            description
-        ))
-
-    if not normalized:
-        raise ValueError("No transaction rows found in CSV")
-
+            transaction = {
+                "item_number": int(row[0].strip()),
+                "card_number": normalize_card_number(row[1]),
+                "transaction_date": parse_yyyymmdd(row[2], "Transaction Date"),
+                "posting_date": parse_yyyymmdd(row[3], "Posting Date"),
+                "transaction_amount": parse_amount(row[4]),
+                "description": row[5].strip(),
+            }
+        if not transaction["description"]:
+            raise ValueError(f"{path.name}: row {row_number} has a blank description.")
+        if len(transaction["description"]) > 255:
+            raise ValueError(f"{path.name}: row {row_number} description exceeds 255 characters.")
+        normalized.append(transaction)
     return normalized
 
-def file_hash(path):
+
+def file_sha256(path):
     digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(65536), b""):
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
-def connect_database():
-    return mysql.connector.connect(
-        host="127.0.0.1",
-        port=int(os.getenv("DB_PORT", "3307")),
-        user=os.environ["DB_USER"],
-        password=os.environ["DB_PASSWORD"],
-        database=os.environ["DB_NAME"],
-        connection_timeout=20
+
+def file_already_imported(cursor, digest):
+    cursor.execute("SELECT import_id FROM import_log WHERE file_sha256 = %s", (digest,))
+    return cursor.fetchone() is not None
+
+
+def insert_actual(cursor, transaction):
+    cursor.execute(
+        """
+        INSERT INTO actuals
+            (item_number, card_number, transaction_date, posting_date,
+             transaction_amount, description)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (
+            transaction["item_number"],
+            transaction["card_number"],
+            transaction["transaction_date"],
+            transaction["posting_date"],
+            transaction["transaction_amount"],
+            transaction["description"],
+        ),
+    )
+    return cursor.lastrowid
+
+
+def insert_journal_entry(cursor, transaction_id, transaction_date, amount, issue):
+    journal_amount = abs(amount).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    cursor.execute(
+        """
+        INSERT INTO accounting_journal
+            (transaction_id, `date`, budget_code, debit_code, debit,
+             credit_code, credit)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            transaction_id,
+            transaction_date,
+            issue["issue_key"],
+            issue["debit_code"],
+            journal_amount,
+            issue["credit_code"],
+            journal_amount,
+        ),
     )
 
-def import_file(connection, path, folder):
-    digest = file_hash(path)
+
+def insert_import_log(cursor, digest, filename, source_folder, rows_imported):
+    cursor.execute(
+        """
+        INSERT INTO import_log
+            (file_sha256, file_name, source_folder, rows_imported)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (digest, filename, source_folder, rows_imported),
+    )
+
+
+def process_file(connection, path, source_type, jira_issues):
+    digest = file_sha256(path)
     cursor = connection.cursor()
-
     try:
-        cursor.execute(
-            "SELECT import_id FROM import_log WHERE file_sha256 = %s",
-            (digest,)
-        )
-
-        if cursor.fetchone():
-            print(f"SKIPPED: {path.name} - already imported")
+        if file_already_imported(cursor, digest):
+            print(f"SKIP: {path.name} was already imported.")
             connection.rollback()
-            return 0
-
-        transactions = normalize_file(path, folder)
-
-        cursor.executemany(
-            """
-            INSERT INTO actuals (
-                item_number,
-                card_number,
-                transaction_date,
-                posting_date,
-                transaction_amount,
-                description
+            return True
+        transactions = read_csv_rows(path, source_type)
+        imported_count = 0
+        errors = []
+        for transaction in transactions:
+            transaction_id = insert_actual(cursor, transaction)
+            imported_count += 1
+            issue, matches = match_jira_issue(transaction["description"], jira_issues)
+            if len(matches) == 0:
+                errors.append(
+                    f"ERROR: No Jira Sub-task matched transaction_id {transaction_id}; "
+                    f"description={transaction['description']!r}. Journal entry not created."
+                )
+                continue
+            if len(matches) > 1:
+                details = "; ".join(
+                    f"{key}: {', '.join(value['keywords'])}"
+                    for key, value in sorted(matches.items())
+                )
+                errors.append(
+                    f"ERROR: Multiple Jira issue matches for transaction_id {transaction_id}; "
+                    f"description={transaction['description']!r}; matches: {details}. "
+                    "Journal entry not created."
+                )
+                continue
+            if not issue["debit_code"] or not issue["credit_code"]:
+                errors.append(
+                    f"ERROR: Jira issue {issue['issue_key']} matched transaction_id "
+                    f"{transaction_id}, but a debit or credit code is blank. "
+                    "Journal entry not created."
+                )
+                continue
+            insert_journal_entry(
+                cursor,
+                transaction_id,
+                transaction["transaction_date"],
+                transaction["transaction_amount"],
+                issue,
             )
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            transactions
-        )
-
-        cursor.execute(
-            """
-            INSERT INTO import_log (
-                file_sha256,
-                file_name,
-                source_folder,
-                rows_imported
-            )
-            VALUES (%s, %s, %s, %s)
-            """,
-            (digest, path.name, folder, len(transactions))
-        )
-
+        insert_import_log(cursor, digest, path.name, source_type, imported_count)
         connection.commit()
-        print(f"IMPORTED: {path.name} - {len(transactions)} rows")
-        return len(transactions)
-
+        print(
+            f"IMPORTED: {path.name}; actuals rows={imported_count}; "
+            f"journal errors={len(errors)}."
+        )
+        for error in errors:
+            print(error)
+        return len(errors) == 0
     except Exception:
         connection.rollback()
         raise
-
     finally:
         cursor.close()
 
+
 def main():
-    connection = connect_database()
-    total = 0
-    failures = []
-
+    jira_issues = get_jira_issues()
+    print(f"Loaded {len(jira_issues)} Jira Sub-task keyword rules.")
+    connection = get_db_connection()
+    overall_success = True
     try:
-        for folder in FOLDERS:
-            directory = ROOT / folder
-
-            if not directory.exists():
+        for source_type, folder in INCOMING_FOLDERS.items():
+            if not folder.exists():
+                print(f"WARNING: Incoming folder does not exist: {folder}")
                 continue
-
-            for path in sorted(directory.glob("*.csv")):
+            for path in sorted(folder.glob("*.csv")):
                 try:
-                    total += import_file(connection, path, folder)
-                except Exception as error:
-                    failures.append(f"{path.name}: {error}")
-                    print(f"FAILED: {path.name}: {error}")
-
+                    if not process_file(connection, path, source_type, jira_issues):
+                        overall_success = False
+                except Exception as exc:
+                    connection.rollback()
+                    overall_success = False
+                    print(f"ERROR processing {path.name}: {exc}", file=sys.stderr)
     finally:
         connection.close()
+    if not overall_success:
+        raise SystemExit(1)
 
-    print(f"TOTAL ROWS IMPORTED: {total}")
-
-    if failures:
-        print("IMPORT ERRORS:")
-        for error in failures:
-            print(error)
-        sys.exit(1)
 
 if __name__ == "__main__":
     main()
