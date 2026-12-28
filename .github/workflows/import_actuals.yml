@@ -1,40 +1,40 @@
-
 name: Import Actuals
 
 on:
   push:
+    branches: [main]
     paths:
-      - 'incoming_debit/*.csv'
-      - 'incoming_credit/*.csv'
-      - 'src/import_actuals.py'
-      - 'requirements.txt'
-      - '.github/workflows/import_actuals.yml'
+      - "incoming_debit/**"
+      - "incoming_credit/**"
+      - "src/import_actuals.py"
+      - ".github/workflows/import_actuals.yml"
   workflow_dispatch:
-
-permissions:
-  contents: read
+  schedule:
+    - cron: "17 13 * * *"
 
 concurrency:
-  group: home-economy-actuals-import
+  group: import-actuals
   cancel-in-progress: false
 
 jobs:
   import-actuals:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
       - name: Configure SSH
+        shell: bash
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
@@ -42,39 +42,43 @@ jobs:
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/home_economy_key
-          chmod 600 ~/.ssh/home_economy_key
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/home_economy_key ~/.ssh/known_hosts
 
-      - name: Establish MySQL SSH tunnel
+      - name: Open Bluehost MySQL tunnel
+        shell: bash
         env:
           SSH_USER: ${{ secrets.SSH_USER }}
-          DB_HOST: ${{ secrets.DB_HOST }}
-          REMOTE_DB_PORT: ${{ secrets.DB_PORT }}
+          SSH_HOST: ${{ secrets.DB_HOST }}
         run: |
-          ssh -f -N \
+          ssh -f -N -i ~/.ssh/home_economy_key \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
             -o ExitOnForwardFailure=yes \
-            -o IdentitiesOnly=yes \
-            -i ~/.ssh/home_economy_key \
-            -L 3307:127.0.0.1:${REMOTE_DB_PORT} \
-            ${SSH_USER}@${DB_HOST}
-
-          for i in {1..15}; do
-            if nc -z 127.0.0.1 3307; then
-              echo "MySQL tunnel established"
-              exit 0
-            fi
+            -o ServerAliveInterval=60 \
+            -L 3307:127.0.0.1:3306 \
+            "$SSH_USER@$SSH_HOST"
+          for attempt in {1..15}; do
+            if nc -z 127.0.0.1 3307; then exit 0; fi
             sleep 2
           done
-
-          echo "MySQL tunnel failed"
+          echo "MySQL SSH tunnel did not become ready."
           exit 1
 
-      - name: Import CSV transactions
+      - name: Import transactions and link supporting documents
+        shell: bash
         env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3307"
           DB_NAME: ${{ secrets.DB_NAME }}
           DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          DB_PORT: '3307'
+          SSH_HOST: ${{ secrets.DB_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_KEY_PATH: ~/.ssh/home_economy_key
+          SSH_KNOWN_HOSTS_PATH: ~/.ssh/known_hosts
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
         run: python src/import_actuals.py
