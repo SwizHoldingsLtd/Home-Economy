@@ -6,11 +6,6 @@ on:
     paths:
       - "incoming_debit/**"
       - "incoming_credit/**"
-      - "src/import_actuals.py"
-      - ".github/workflows/import_actuals.yml"
-  workflow_dispatch:
-  schedule:
-    - cron: "17 13 * * *"
 
 concurrency:
   group: import-actuals
