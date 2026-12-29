@@ -143,11 +143,8 @@ def read_csv_rows(path, source_type):
             continue
         if len(row) < len(expected):
             raise ValueError(f"{path.name}: row {row_number} has too few columns.")
-        if source_type == "debit":
-            date_text, amount, description, date_label = row[2], row[3], row[4], "Date Posted"
-        else:
-            date_text, amount, description, date_label = row[2], row[4], row[5], "Transaction Date"
-        transaction_date = parse_yyyymmdd(date_text, date_label)
+        transaction_date = parse_yyyymmdd(row[2], "transaction")  # Column 3 in both files
+        amount, description = row[3:5] if source_type == "debit" else row[4:6]
         amount = abs(parse_amount(amount))
         description = description.strip()
         if not description or len(description) > 255:
