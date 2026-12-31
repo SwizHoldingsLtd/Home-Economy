@@ -39,9 +39,6 @@ def read_csv_rows(path,source_type):
 # IMPORT LOG
 #-------------------------------
 
-# used for fingerprinting files
-import hashlib
-
 # used for reading environment variables
 import os
 
@@ -114,11 +111,10 @@ def log_import(path,subtasks):
             return None
 
         # add the import log entry
-        file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()
         cur.execute("""INSERT INTO import_log
-                       (file_sha256,source_folder,file_name,rows_imported,imported_at)
+                       (source_folder,file_name,rows_imported,imported_at)
                        VALUES (%s,%s,%s,%s,%s)""",
-                    (file_sha256,source_folder,file_name,len(rows),datetime.now()))
+                    (source_folder,file_name,len(rows),datetime.now()))
         import_id=cur.lastrowid
 
         # add the actuals and their journal entries
