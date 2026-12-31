@@ -418,6 +418,141 @@ def create_initiative_summary():
         cur.execute(sql)
 
 #-------------------------------
+# Balance Sheet
+#-------------------------------
+
+def create_balance_sheet():
+    sql="""CREATE OR REPLACE VIEW balance_sheet AS
+    WITH RECURSIVE
+    accounts AS (
+        SELECT CONVERT(field_code USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS code,
+               LOWER(account_type) AS kind
+        FROM chart_of_accounts
+    ),
+    -- one line for each side of a journal entry: debits positive, credits negative
+    legs AS (
+        SELECT `date` AS entry_date,budget_code,debit_code AS code,debit AS amount
+        FROM accounting_journal
+        UNION ALL
+        SELECT `date`,budget_code,credit_code,-credit
+        FROM accounting_journal
+    ),
+    -- every month end from the first entry to today
+    months AS (
+        SELECT LAST_DAY(MIN(`date`)) AS period_end,
+               LAST_DAY(GREATEST(MAX(`date`),CURDATE())) AS last_end
+        FROM accounting_journal
+        UNION ALL
+        SELECT LAST_DAY(period_end + INTERVAL 1 MONTH),last_end
+        FROM months WHERE period_end < last_end
+    ),
+    codes AS (
+        SELECT budget_code,LAST_DAY(MIN(`date`)) AS first_end
+        FROM accounting_journal GROUP BY budget_code
+    ),
+    activity AS (
+        SELECT LAST_DAY(l.entry_date) AS period_end,l.budget_code,
+               SUM(CASE WHEN a.kind LIKE '%asset%' THEN l.amount ELSE 0 END) AS assets,
+               SUM(CASE WHEN a.kind LIKE '%liabilit%' THEN -l.amount ELSE 0 END) AS liabilities,
+               SUM(CASE WHEN a.kind LIKE '%equity%' OR a.kind LIKE '%expense%' OR (a.kind LIKE '%income%' OR a.kind LIKE '%revenue%') THEN -l.amount ELSE 0 END) AS equity
+        FROM legs l
+        LEFT JOIN accounts a
+               ON a.code=CONVERT(l.code USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+        GROUP BY 1,2
+    ),
+    totals AS (
+        SELECT m.period_end,c.budget_code,
+               SUM(COALESCE(v.assets,0)) OVER (PARTITION BY c.budget_code ORDER BY m.period_end) AS assets,
+               SUM(COALESCE(v.liabilities,0)) OVER (PARTITION BY c.budget_code ORDER BY m.period_end) AS liabilities,
+               SUM(COALESCE(v.equity,0)) OVER (PARTITION BY c.budget_code ORDER BY m.period_end) AS equity
+        FROM codes c
+        JOIN months m ON m.period_end>=c.first_end
+        LEFT JOIN activity v ON v.period_end=m.period_end AND v.budget_code<=>c.budget_code
+    )
+    SELECT x.period_end,
+           e.issue_key AS epic_key,e.summary AS epic_summary,
+           t.issue_key AS task_key,t.summary AS task_summary,
+           x.budget_code AS subtask_key,s.summary AS subtask_summary,
+           x.assets,x.liabilities,x.equity
+    FROM totals x
+    LEFT JOIN jira s ON CONVERT(s.issue_key USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+                      = CONVERT(x.budget_code USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+    LEFT JOIN jira t ON t.issue_key=s.parent_key
+    LEFT JOIN jira e ON e.issue_key=t.parent_key"""
+
+    with db_connection() as conn, conn.cursor() as cur:
+        cur.execute(sql)
+
+#-------------------------------
+# Income Statement
+#-------------------------------
+
+def create_income_statement():
+    sql="""CREATE OR REPLACE VIEW income_statement AS
+    WITH RECURSIVE
+    accounts AS (
+        SELECT CONVERT(field_code USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS code,
+               LOWER(account_type) AS kind
+        FROM chart_of_accounts
+    ),
+    -- one line for each side of a journal entry: debits positive, credits negative
+    legs AS (
+        SELECT `date` AS entry_date,budget_code,debit_code AS code,debit AS amount
+        FROM accounting_journal
+        UNION ALL
+        SELECT `date`,budget_code,credit_code,-credit
+        FROM accounting_journal
+    ),
+    -- every month end from the first entry to today
+    months AS (
+        SELECT LAST_DAY(MIN(`date`)) AS period_end,
+               LAST_DAY(GREATEST(MAX(`date`),CURDATE())) AS last_end
+        FROM accounting_journal
+        UNION ALL
+        SELECT LAST_DAY(period_end + INTERVAL 1 MONTH),last_end
+        FROM months WHERE period_end < last_end
+    ),
+    codes AS (
+        SELECT budget_code,LAST_DAY(MIN(`date`)) AS first_end
+        FROM accounting_journal GROUP BY budget_code
+    ),
+    activity AS (
+        SELECT LAST_DAY(l.entry_date) AS period_end,l.budget_code,
+               SUM(CASE WHEN (a.kind LIKE '%income%' OR a.kind LIKE '%revenue%') THEN -l.amount ELSE 0 END) AS revenue,
+               SUM(CASE WHEN a.kind LIKE '%expense%' THEN l.amount ELSE 0 END) AS expenses
+        FROM legs l
+        LEFT JOIN accounts a
+               ON a.code=CONVERT(l.code USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+        GROUP BY 1,2
+    ),
+    totals AS (
+        SELECT m.period_end,c.budget_code,
+               COALESCE(v.revenue,0) AS revenue,
+               COALESCE(v.expenses,0) AS expenses,
+               SUM(COALESCE(v.revenue,0)) OVER (PARTITION BY c.budget_code,YEAR(m.period_end)
+                                              ORDER BY m.period_end) AS ytd_revenue,
+               SUM(COALESCE(v.expenses,0)) OVER (PARTITION BY c.budget_code,YEAR(m.period_end)
+                                              ORDER BY m.period_end) AS ytd_expenses
+        FROM codes c
+        JOIN months m ON m.period_end>=c.first_end
+        LEFT JOIN activity v ON v.period_end=m.period_end AND v.budget_code<=>c.budget_code
+    )
+    SELECT x.period_end,YEAR(x.period_end) AS fiscal_year,
+           e.issue_key AS epic_key,e.summary AS epic_summary,
+           t.issue_key AS task_key,t.summary AS task_summary,
+           x.budget_code AS subtask_key,s.summary AS subtask_summary,
+           x.revenue,x.expenses,x.revenue-x.expenses AS profit,
+           x.ytd_revenue,x.ytd_expenses,x.ytd_revenue-x.ytd_expenses AS ytd_profit
+    FROM totals x
+    LEFT JOIN jira s ON CONVERT(s.issue_key USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+                      = CONVERT(x.budget_code USING utf8mb4) COLLATE utf8mb4_0900_ai_ci
+    LEFT JOIN jira t ON t.issue_key=s.parent_key
+    LEFT JOIN jira e ON e.issue_key=t.parent_key"""
+
+    with db_connection() as conn, conn.cursor() as cur:
+        cur.execute(sql)
+
+#-------------------------------
 # RUN
 #-------------------------------
 
@@ -430,3 +565,5 @@ if __name__=="__main__":
             if import_id: print(f"Imported {path.name} as import_id {import_id}.")
     link_support(subtasks)
     create_initiative_summary()
+    create_balance_sheet()
+    create_income_statement()
