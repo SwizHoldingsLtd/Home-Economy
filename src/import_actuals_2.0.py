@@ -30,7 +30,7 @@ def read_csv_rows(path,source_type):
             "item_number":len(result)+1,
             "source":str(path.resolve()),
             "transaction_date":datetime.strptime(row[2].strip(),"%Y%m%d").date(),
-            "transaction_amount":abs(Decimal(amount.replace(",","").replace("$",""))).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP),
+            "transaction_amount":"transaction_amount":abs(Decimal(amount)).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP),
             "description":description.strip()
         })
     return result
